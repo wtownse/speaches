@@ -4,9 +4,9 @@ version = "0.1.0"
 requires-python = "==3.12.*"
 # https://packaging.python.org/en/latest/specifications/version-specifiers/#id5
 dependencies = [
-    "ctranslate2>=4.5.0",
+    "ctranslate2>=4.5.0,<6.0.0",
     "fastapi>=0.121.1",
-    "faster-whisper>=1.1.1",
+    "faster-whisper>=1.0.0,<1.2.0",
     "huggingface-hub>=0.33.4",
     "kokoro-onnx[gpu]>=0.4.5,<0.5.0",
     "numpy>=2.3.1",
@@ -27,6 +27,8 @@ dependencies = [
     "gradio>=5.49.1",
     "httpx-sse>=0.4.1",
     "pyannote-audio>=4.0.3",
+    # PyAV (av package) - pinned to version compatible with FFmpeg 6.x in ROCm base image
+    "av==13.1.0",
     "opentelemetry-distro>=0.61b0",
     "opentelemetry-exporter-otlp>=1.40.0",
     "opentelemetry-instrumentation-asgi>=0.61b0",
@@ -42,6 +44,10 @@ dependencies = [
     "opentelemetry-instrumentation-urllib>=0.61b0",
     "opentelemetry-instrumentation-urllib3>=0.61b0",
     "opentelemetry-instrumentation-system-metrics>=0.61b0",
+]
+override-dependencies = [
+    "onnxruntime-rocm>=1.24.4 ; platform_machine == 'x86_64'",
+    "onnxruntime>=1.24.4 ; platform_machine != 'x86_64'",
 ]
 
 [dependency-groups]
@@ -93,8 +99,13 @@ markers = [
 [tool.uv]
 required-version = "~=0.10" # Dockefile needs to be updated if this is changed
 constraint-dependencies = ["llvmlite>=0.40.0"]
-# TODO: create an issue on https://github.com/thewh1teagle/kokoro-onnx regarding this
-override-dependencies = ["onnxruntime-gpu>=1.24.4 ; platform_machine == 'x86_64'", "onnxruntime>=1.24.4 ; platform_machine != 'x86_64'", "av~=15.0", "torchaudio<2.9", "torchcodec; sys_platform == 'never'"]
+# PyAV (av package) - pinned to version compatible with FFmpeg 6.x in ROCm base image
+override-dependencies = [
+    "onnxruntime-rocm>=1.24.4 ; platform_machine == 'x86_64'",
+    "onnxruntime>=1.24.4 ; platform_machine != 'x86_64'",
+    # Use PyAV 13.x which has wheels compatible with FFmpeg 6.x
+    "av==13.1.0",
+]
 
 [tool.uv.workspace]
 members = [

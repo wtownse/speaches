@@ -1,9 +1,21 @@
 from typing import Any, Literal
 
+import onnxruntime as ort
 from pydantic import BaseModel, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 type Device = Literal["cpu", "cuda", "auto"]
+
+def get_available_providers() -> list[str]:
+    """Get available ONNX Runtime providers, prioritizing GPU providers."""
+    if not hasattr(get_available_providers, "_cached"):
+        get_available_providers._cached = ort.get_available_providers()
+    return get_available_providers._cached
+
+def is_cuda_available() -> bool:
+    """Check if CUDA-compatible GPU is available (includes ROCm via HIP)."""
+    providers = get_available_providers()
+    return "CUDAExecutionProvider" in providers or "ROCMExecutionProvider" in providers
 
 # https://github.com/OpenNMT/CTranslate2/blob/master/docs/quantization.md#quantize-on-model-conversion
 type Quantization = Literal[
@@ -26,14 +38,19 @@ class OrtOptions(BaseModel):
     """
     List of ORT providers to exclude from the inference session.
     """
-    provider_priority: dict[str, int] = {"CUDAExecutionProvider": 100}
+    provider_priority: dict[str, int] = {}
     """
     Dictionary of ORT providers and their priority. The higher the value, the higher the priority. Default priority for a provider if not specified is 0.
+
+    By default, uses ONNX Runtime's auto-detected provider order which respects available GPU backends (CUDA/ROCm).
+    To manually prioritize, set values based on get_available_providers() output.
     """
     provider_opts: dict[str, dict[str, Any]] = {}
     """
     Dictionary of ORT provider options. The keys are provider names, and the values are dictionaries of options.
-    Example: {"CUDAExecutionProvider": {"cudnn_conv_algo_search": "DEFAULT"}}
+
+    For CUDA (NVIDIA): {"CUDAExecutionProvider": {"cudnn_conv_algo_search": "DEFAULT"}}
+    For ROCm (AMD): {"ROCMExecutionProvider": {"tunable_op_enable": True}}
     """
 
 

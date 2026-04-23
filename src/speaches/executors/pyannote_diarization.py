@@ -79,7 +79,8 @@ class PyannoteDiarizationModelManager(BaseModelManager["Pipeline"]):
         logger.info(f"Loading pyannote diarization pipeline: {model_id}")
         pipeline = Pipeline.from_pretrained(model_id)
         assert pipeline is not None, f"Failed to load pyannote diarization pipeline for model '{model_id}'"
-        if torch.cuda.is_available():
-            logger.info("CUDA available, moving diarization pipeline to GPU")
-            pipeline.to(torch.device("cuda"))
+        device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        if device.type == "cuda":
+            logger.info("GPU available, moving diarization pipeline to GPU")
+        pipeline.to(device)
         return pipeline

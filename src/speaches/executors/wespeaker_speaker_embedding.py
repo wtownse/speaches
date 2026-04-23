@@ -79,8 +79,10 @@ class WespeakerSpeakerEmbeddingModelManager(BaseModelManager):
         logger.info(f"Loading speaker embedding model: {model_id}")
         model = Model.from_pretrained(model_id)
         assert model is not None, f"Failed to load speaker embedding model '{model_id}'"
-        if torch.cuda.is_available():
-            model.to(torch.device("cuda"))
+        device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        if device.type == "cuda":
+            logger.info("GPU available, moving speaker embedding model to GPU")
+        model.to(device)
         return Inference(model, window="whole")
 
     @traced()

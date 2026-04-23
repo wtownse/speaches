@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal, TypedDict
+from uuid import uuid4
 
 import gradio as gr
 from openai import AsyncOpenAI, AsyncStream
@@ -92,12 +93,22 @@ def handle_text_audio_reply(chat_completion: ChatCompletion, state: VoiceChatSta
     choice = chat_completion.choices[0]
     assert choice.message.audio is not None
 
+    # Decode audio data
+    audio_bytes = base64.b64decode(choice.message.audio.data)
+
+    # Create a temporary file for the audio
     with NamedTemporaryFile(suffix=".wav", delete=False) as tmp_file:
-        tmp_file.write(base64.b64decode(choice.message.audio.data))
+        tmp_file.write(audio_bytes)
         tmp_file_path = Path(tmp_file.name)
 
     text_chat_message = gr.ChatMessage(role="assistant", content=choice.message.audio.transcript)
-    audio_chat_message = gr.ChatMessage(role="assistant", content=gr.FileData(path=str(tmp_file_path)))
+
+    # Return an Audio component that will show a player
+    # Note: Gradio's ChatMessage doesn't support autoplay, but this shows a clean audio player
+    audio_chat_message = gr.ChatMessage(
+        role="assistant",
+        content=gr.Audio(value=str(tmp_file_path), label="Audio Response", autoplay=True)
+    )
 
     state.openai_messages.append(
         ChatCompletionAssistantMessageParam(
@@ -137,7 +148,15 @@ async def create_text_audio_stream_reply(
 
     async for chat_completion_chunk in chat_completion_chunk_stream:
         choice = chat_completion_chunk.choices[0]
-        audio_dict: dict = getattr(choice.delta, "audio", {})
+        # delta.audio can be None, {}, or a dict with transcript/data
+        audio_val = getattr(choice.delta, "audio", None)
+        if audio_val is None:
+            audio_dict: dict = {}
+        elif isinstance(audio_val, dict):
+            audio_dict = audio_val
+        else:
+            logger.warning(f"Unexpected audio type: {type(audio_val)}, value: {audio_val}")
+            audio_dict = {}
 
         if id_ := audio_dict.get("id"):
             assert isinstance(id_, str)
@@ -145,23 +164,28 @@ async def create_text_audio_stream_reply(
 
         transcript = audio_dict.get("transcript")
         audio_data = audio_dict.get("data")
-        assert transcript is None or audio_data is None, "Assumption violated: transcript XOR audio_data"
-        # NOTE: not a valid assumption but I want to keep it as a reference
-        # assert transcript is not None or audio_data is not None, "Assumption violated: transcript OR audio_data"
 
+        # NOTE: OpenAI streams transcript and audio data separately.
+        # LM Studio may not follow this exact format.
         if transcript is not None:
             assert isinstance(transcript, str)
             text_chat_message.content += transcript
             yield [text_chat_message]
         elif audio_data is not None:
-            logger.warning(f"Received audio data: {len(audio_data)} bytes")
+            logger.debug(f"Received audio data: {len(audio_data)} bytes")
             assert isinstance(audio_data, str)
             audio_data_bytes = base64.b64decode(audio_data)
-            logger.warning(f"Received audio data: {len(audio_data_bytes)} bytes")
+            logger.debug(f"Received audio data: {len(audio_data_bytes)} bytes after decode")
             full_audio_data_bytes += audio_data_bytes
         else:
-            # NOTE: usually happens on the first and last message. Expected but keeping for reference
-            logger.warning(f"Neither transcript nor audio data received: {audio_dict}")
+            # Empty audio dict is normal for some chunks (e.g., initial/final chunks)
+            if audio_dict:
+                logger.debug(f"Audio chunk with no transcript/data: {audio_dict}")
+
+    # Handle cases where audio_id might not be available (e.g., LM Studio doesn't return it)
+    if audio_id is None:
+        logger.warning("No audio_id found in stream chunks, using generated ID")
+        audio_id = "audio_" + str(uuid4())
 
     converted_audio_data_bytes = convert_audio_format(full_audio_data_bytes, OUTPUT_AUDIO_SAMPLE_RATE, "wav")
 
@@ -170,7 +194,6 @@ async def create_text_audio_stream_reply(
 
     yield [text_chat_message, gr.ChatMessage(role="assistant", content=gr.FileData(path=tmp_file.name))]
 
-    assert audio_id is not None
     state.openai_messages.append(
         ChatCompletionAssistantMessageParam(
             role="assistant",
@@ -208,43 +231,69 @@ def create_audio_chat_tab(config: Config, api_key_input: gr.Textbox) -> None:
         api_key: str,
         request: gr.Request,
     ) -> AsyncGenerator[list[gr.ChatMessage] | gr.ChatMessage]:
-        openai_client = openai_client_from_gradio_req(request, config, api_key or None)
-        # openai_client = AsyncOpenAI(base_url="https://api.openai.com/v1")  # HACK: for easier testing
+        # Validate model is provided
+        if not model or model == "no-models-available":
+            error_msg = (
+                "No chat model selected. Please switch to a different tab and return to this tab "
+                "to populate the model list, or configure your OpenAI-compatible API endpoint."
+            )
+            raise gr.Error(error_msg)
+
+        # Use the Speaches API proxy which handles audio generation
+        openai_client = openai_client_from_gradio_req(request, config, api_key if api_key else None)
 
         state.openai_messages.append(gradio_message_to_openai_message(message))
 
         modalities: list[Modality] = ["text", "audio"]
         voice = "alloy"
-        if "audio" not in modalities:
-            audio = None
-        elif stream:
-            audio = ChatCompletionAudioParam(voice=voice, format="pcm16")
-        else:
-            audio = ChatCompletionAudioParam(
-                voice=voice, format="wav"
-            )  # TODO: make configurable. Will need to update temporary file suffix as well
+        audio_format = "wav"  # Speaches API uses WAV for non-streaming
 
-        chat_completion = await openai_client.chat.completions.create(
-            messages=state.openai_messages,
-            model=model,
-            modalities=modalities,
-            audio=audio,
-            stream=stream,
-            n=1,  # explicitely set to 1 as multiple choices are not supported
-        )
+        try:
+            chat_completion = await openai_client.chat.completions.create(
+                messages=state.openai_messages,
+                model=model,
+                modalities=modalities,
+                audio=ChatCompletionAudioParam(voice=voice, format=audio_format),
+                stream=stream,
+                n=1,
+            )
 
-        if isinstance(chat_completion, ChatCompletion) and "audio" not in modalities:
-            yield handle_text_reply(chat_completion, state)
-        elif isinstance(chat_completion, ChatCompletion) and "audio" in modalities:
-            yield handle_text_audio_reply(chat_completion, state)
-        elif isinstance(chat_completion, AsyncStream) and "audio" not in modalities:
-            async for chat_message in handle_text_stream_reply(chat_completion, state):
-                yield chat_message
-        elif isinstance(chat_completion, AsyncStream) and "audio" in modalities:
-            async for chat_messages in create_text_audio_stream_reply(chat_completion, state):
-                yield chat_messages
-        else:
-            raise ValueError(f"Unsupported response type: {type(chat_completion)}")
+            # Handle response based on whether streaming was requested and if audio is in modalities
+            if isinstance(chat_completion, ChatCompletion):
+                if "audio" not in modalities:
+                    yield handle_text_reply(chat_completion, state)
+                else:
+                    yield handle_text_audio_reply(chat_completion, state)
+            elif isinstance(chat_completion, AsyncStream):
+                if "audio" not in modalities:
+                    async for chat_message in handle_text_stream_reply(chat_completion, state):
+                        yield chat_message
+                else:
+                    # Audio streaming - try the stream reply handler
+                    async for chat_messages in create_text_audio_stream_reply(chat_completion, state):
+                        yield chat_messages
+            else:
+                raise ValueError(f"Unsupported response type: {type(chat_completion)}")
+        except Exception as e:
+            logger.exception("Error during chat completion")
+            # If streaming failed and we were trying to stream with audio, retry without streaming
+            if stream and "audio" in modalities:
+                try:
+                    logger.info("Streaming failed, retrying without streaming for audio modality")
+                    chat_completion = await openai_client.chat.completions.create(
+                        messages=state.openai_messages,
+                        model=model,
+                        modalities=modalities,
+                        audio=ChatCompletionAudioParam(voice=voice, format="wav"),
+                        stream=False,
+                        n=1,
+                    )
+                    yield handle_text_audio_reply(chat_completion, state)
+                except Exception as e2:
+                    logger.exception("Error during fallback chat completion")
+                    raise gr.Error(str(e2))
+            else:
+                raise gr.Error(str(e))
 
     async def update_chat_model_dropdown() -> gr.Dropdown:
         # NOTE: not using `openai_client_from_gradio_req` because we aren't intrested in making API calls to `speaches` but rather to whatever the user specified as LLM api
@@ -253,8 +302,20 @@ def create_audio_chat_tab(config: Config, api_key_input: gr.Textbox) -> None:
             api_key=config.chat_completion_api_key.get_secret_value(),
             max_retries=0,
         )
-        models = (await openai_client.models.list()).data
-        model_ids: list[str] = [model.id for model in models]
+        try:
+            models = (await openai_client.models.list()).data
+            model_ids: list[str] = [model.id for model in models]
+        except Exception:
+            logger.exception("Failed to fetch models from API")
+            model_ids = []
+
+        if not model_ids:
+            return gr.Dropdown(
+                choices=["no-models-available"],
+                label="Chat Model",
+                value="no-models-available",
+                info="No models found. Check your API endpoint configuration.",
+            )
         return gr.Dropdown(
             choices=model_ids,
             label="Chat Model",
@@ -266,8 +327,8 @@ def create_audio_chat_tab(config: Config, api_key_input: gr.Textbox) -> None:
         chat_model_dropdown = gr.Dropdown(
             choices=[],
             label="Chat Model",
-            info="For this dropdown to be populated, you need to switch to a different tab and then come back to this tab.",
-            value=None,
+            value="",
+            info="Select a model from your OpenAI-compatible API endpoint.",
         )
         stream_checkbox = gr.Checkbox(label="Stream", value=True)
         gr.ChatInterface(

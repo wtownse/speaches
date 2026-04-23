@@ -145,15 +145,21 @@ CompletionClientDependency = Annotated[AsyncCompletions, Depends(get_completion_
 def get_speech_client() -> AsyncSpeech:
     config = get_config()
     if config.loopback_host_url is None:
-        # this might not work as expected if `speech_router` won't have shared state (access to the same `model_manager`) with the main FastAPI `app`. TODO: verify
-        from speaches.routers.speech import (
-            router as speech_router,
-        )
+        # Use the main app's transport to ensure shared state (executor_registry, model_manager)
+        from fastapi import FastAPI
+
+        from speaches.routers.chat import router as chat_router
+        from speaches.routers.speech import router as speech_router
+
+        # Create a test app with all necessary routers to share the LRU-cached state
+        app = FastAPI()
+        app.include_router(chat_router)
+        app.include_router(speech_router)
 
         http_client = AsyncClient(
-            transport=ASGITransport(speech_router),
+            transport=ASGITransport(app),
             base_url="http://test/v1",
-        )  # NOTE: "test" can be replaced with any other value
+        )
     else:
         http_client = AsyncClient(
             base_url=f"{config.loopback_host_url}/v1",

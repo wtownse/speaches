@@ -27,7 +27,7 @@ from pydantic import Field, model_validator
 from speaches import text_utils
 from speaches.dependencies import (
     CompletionClientDependency,
-    SpeechClientDependency,
+    get_speech_client,
     TranscriptionClientDependency,
 )
 from speaches.text_utils import SentenceChunker, format_as_sse
@@ -230,7 +230,6 @@ class AudioChatStream:
 async def handle_completions(
     chat_completion_client: CompletionClientDependency,
     transcription_client: TranscriptionClientDependency,
-    speech_client: SpeechClientDependency,
     body: Annotated[CompletionCreateParamsBase, Body()],
 ) -> Response | StreamingResponse:
     assert body.n is None or body.n == 1, "Multiple choices (`n` > 1) are not supported"
@@ -337,6 +336,8 @@ async def handle_completions(
             debug=error_info,
         ) from e
     if isinstance(chat_completion, AsyncStream):
+        # Get speech client directly (not via dependency injection) to avoid FastAPI middleware context issues in nested async generators
+        speech_client = get_speech_client()
 
         async def inner() -> AsyncGenerator[str]:
             audio_chat_stream = AudioChatStream(chat_completion, speech_client, SentenceChunker(), body)
@@ -345,6 +346,8 @@ async def handle_completions(
 
         return StreamingResponse(inner(), media_type="text/event-stream")
     elif isinstance(chat_completion, ChatCompletion):
+        # Get speech client directly (not via dependency injection) to avoid FastAPI middleware context issues
+        speech_client = get_speech_client()
         for i in range(len(chat_completion.choices)):
             if body.modalities is None or "audio" not in body.modalities:
                 continue
